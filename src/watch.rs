@@ -61,8 +61,13 @@ pub fn run(repo_root: &Path, env: &Environment) -> Result<()> {
     }
 
     let running = Arc::new(AtomicBool::new(false));
+    let startup = run_startup_backup(repo_root, env);
     let mut last_backup_finished = None;
     let mut suppressed_events = None;
+    if startup.suppress_custom_backup_events {
+        suppressed_events =
+            suppress_custom_backup_events(&event_rules, startup.finished_at, debounce);
+    }
     loop {
         let event = rx.recv().context("watch channel closed")??;
         let mut changed_paths = relevant_unsuppressed_event_paths(
@@ -140,63 +145,104 @@ pub fn run(repo_root: &Path, env: &Environment) -> Result<()> {
         if scopes.is_empty() || running.swap(true, Ordering::SeqCst) {
             continue;
         }
-        structured_log::info(
-            "backup_started",
-            &[("scopes", json!(display_event_paths(&scopes)))],
-        );
-        let backup_started = Instant::now();
-        let result = backup::run(
-            repo_root,
-            env,
-            &BackupOptions {
-                no_git: false,
-                scopes,
-                ..BackupOptions::default()
-            },
-        );
-        let backup_cost = backup_started.elapsed();
+        let outcome = run_backup_pass(repo_root, env, BackupTrigger::Watch, scopes);
         running.store(false, Ordering::SeqCst);
-        let report = match result {
-            Ok(report) => report,
-            Err(err) => {
-                structured_log::error(
-                    "backup_failed",
-                    &[
-                        ("error", json!(format!("{err:#}"))),
-                        ("cost", json!(format!("{} ms", backup_cost.as_millis()))),
-                        ("continuing", json!(true)),
-                    ],
-                );
-                suppressed_events =
-                    suppress_custom_backup_events(&event_rules, Instant::now(), debounce);
-                last_backup_finished = Some(Instant::now());
-                continue;
-            }
-        };
-        for action in &report.actions {
-            structured_log::info("backup_action", &[("action", json!(action))]);
-        }
-        structured_log::info(
-            "backup_completed",
-            &[
-                ("added", json!(report.added)),
-                ("updated", json!(report.updated)),
-                ("deleted", json!(report.deleted)),
-                ("unchanged", json!(report.unchanged)),
-                ("skipped", json!(report.skipped)),
-                ("visited", json!(report.visited)),
-                ("cost", json!(format!("{} ms", backup_cost.as_millis()))),
-            ],
-        );
-        if report
-            .actions
-            .iter()
-            .any(|action| action.starts_with("run custom backup "))
-        {
+        if outcome.suppress_custom_backup_events {
             suppressed_events =
-                suppress_custom_backup_events(&event_rules, Instant::now(), debounce);
+                suppress_custom_backup_events(&event_rules, outcome.finished_at, debounce);
         }
-        last_backup_finished = Some(Instant::now());
+        last_backup_finished = Some(outcome.finished_at);
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackupTrigger {
+    Startup,
+    Watch,
+}
+
+impl BackupTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Startup => "startup",
+            Self::Watch => "watch",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BackupPassOutcome {
+    finished_at: Instant,
+    suppress_custom_backup_events: bool,
+}
+
+fn run_startup_backup(repo_root: &Path, env: &Environment) -> BackupPassOutcome {
+    run_backup_pass(repo_root, env, BackupTrigger::Startup, Vec::new())
+}
+
+fn run_backup_pass(
+    repo_root: &Path,
+    env: &Environment,
+    trigger: BackupTrigger,
+    scopes: Vec<PathBuf>,
+) -> BackupPassOutcome {
+    structured_log::info(
+        "backup_started",
+        &[
+            ("trigger", json!(trigger.as_str())),
+            ("scopes", json!(display_backup_scopes(&scopes))),
+        ],
+    );
+    let backup_started = Instant::now();
+    let result = backup::run(
+        repo_root,
+        env,
+        &BackupOptions {
+            no_git: false,
+            scopes,
+            ..BackupOptions::default()
+        },
+    );
+    let backup_cost = backup_started.elapsed();
+    let finished_at = Instant::now();
+    let suppress_custom_backup_events = match result {
+        Ok(report) => {
+            for action in &report.actions {
+                structured_log::info("backup_action", &[("action", json!(action))]);
+            }
+            structured_log::info(
+                "backup_completed",
+                &[
+                    ("added", json!(report.added)),
+                    ("updated", json!(report.updated)),
+                    ("deleted", json!(report.deleted)),
+                    ("unchanged", json!(report.unchanged)),
+                    ("skipped", json!(report.skipped)),
+                    ("visited", json!(report.visited)),
+                    ("cost", json!(format!("{} ms", backup_cost.as_millis()))),
+                ],
+            );
+            report
+                .actions
+                .iter()
+                .any(|action| action.starts_with("run custom backup "))
+        }
+        Err(err) => {
+            structured_log::error(
+                "backup_failed",
+                &[
+                    ("error", json!(format!("{err:#}"))),
+                    ("cost", json!(format!("{} ms", backup_cost.as_millis()))),
+                    ("continuing", json!(true)),
+                ],
+            );
+            true
+        }
+    };
+
+    BackupPassOutcome {
+        finished_at,
+        suppress_custom_backup_events,
     }
 }
 
@@ -559,6 +605,14 @@ fn display_event_paths(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
+fn display_backup_scopes(scopes: &[PathBuf]) -> String {
+    if scopes.is_empty() {
+        "<all>".to_string()
+    } else {
+        display_event_paths(scopes)
+    }
+}
+
 fn dedup_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
     paths.sort();
     paths.dedup();
@@ -890,6 +944,32 @@ mod tests {
             backup_interval_deadline(Some(now), Duration::from_secs(10)),
             Some(now + Duration::from_secs(10))
         );
+    }
+
+    #[test]
+    fn startup_backup_runs_unscoped_full_backup() {
+        let home = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        fs::write(home.path().join(".zshrc"), "zsh\n").unwrap();
+        fs::write(
+            repo.path().join("dotr.toml"),
+            r#"
+            [[path]]
+            src = "~/.zshrc"
+            "#,
+        )
+        .unwrap();
+        let env = env_for(home.path());
+
+        let outcome = run_startup_backup(repo.path(), &env);
+
+        assert!(outcome.finished_at <= Instant::now());
+        assert!(!outcome.suppress_custom_backup_events);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("files/home/.zshrc")).unwrap(),
+            "zsh\n"
+        );
+        assert!(repo.path().join("metadata/index.json").is_file());
     }
 
     #[test]

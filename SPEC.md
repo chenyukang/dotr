@@ -642,12 +642,14 @@ Path traversal protection is mandatory:
 Behavior:
 
 1. Watch configured source paths.
-2. Ignore events matching exclude rules.
-3. Debounce bursts of changes.
-4. Acquire a process lock.
-5. Run the same Rust backup pipeline as `dotr backup`.
-6. Enforce `backup_interval_secs` for watch-triggered backups.
-7. Log actions and failures.
+2. After watcher registration, run one unscoped startup backup pass to catch
+   changes made while `dotr watch` or `dotr daemon` was stopped.
+3. Ignore events matching exclude rules.
+4. Debounce bursts of changes.
+5. Acquire a process lock.
+6. Run the same Rust backup pipeline as `dotr backup`.
+7. Enforce `backup_interval_secs` for watch-triggered backups.
+8. Log actions and failures.
 
 The watcher must ignore changes inside the backup repository itself unless the
 repository is explicitly listed as a source path.
@@ -672,7 +674,8 @@ Behavior:
 
 - `start` resolves the repository, writes dotr's own user-level daemon config,
   records the current executable path, and spawns `dotr --repo <repo> watch` in
-  the background.
+  the background. Because the daemon runs `watch`, daemon startup performs the
+  unscoped startup backup after watcher registration.
 - `start` reads `[daemon].log_path` and `[daemon].log_level` from `dotr.toml`;
   omitted values default to `~/.local/state/dotr/dotr-watch.log` and `info`.
 - Watch-triggered backups are scoped to changed paths after debounce. Scope

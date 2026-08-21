@@ -297,6 +297,10 @@ that points at the resolved repository and current `dotr` executable, then
 launches `dotr --repo <repo> watch` in the background. It does not install a
 systemd unit, launchd plist, or any OS-specific service file.
 
+After registering configured source watches, the background watcher runs one
+full backup pass. This catches changes made while the daemon was stopped; later
+watch-triggered backups remain scoped to the changed paths.
+
 Daemon logs default to:
 
 ```text
