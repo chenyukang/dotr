@@ -11,7 +11,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use globset::GlobSet;
-use notify::{RecursiveMode, Watcher};
+use notify::{
+    EventKind, RecursiveMode, Watcher,
+    event::{AccessKind, AccessMode},
+};
 use serde_json::json;
 
 use crate::{
@@ -22,6 +25,15 @@ use crate::{
     structured_log,
 };
 
+fn is_read_event(kind: EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Access(
+            AccessKind::Open(_) | AccessKind::Read | AccessKind::Close(AccessMode::Read)
+        )
+    )
+}
+
 pub fn run(repo_root: &Path, env: &Environment) -> Result<()> {
     let config = Config::load(repo_root)?;
     let debounce = Duration::from_secs(config.watch.debounce_secs);
@@ -31,7 +43,11 @@ pub fn run(repo_root: &Path, env: &Environment) -> Result<()> {
     let watch_specs = watch_specs_for_sources(&source_roots);
 
     let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |result| {
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        // Opening sources during a backup must not trigger another backup.
+        if matches!(&result, Ok(event) if is_read_event(event.kind)) {
+            return;
+        }
         let _ = tx.send(result);
     })
     .context("failed to create filesystem watcher")?;
@@ -365,6 +381,7 @@ impl WatchRules {
                 event_sources,
                 include,
                 local_excludes,
+                force: path_config.force,
             });
         }
 
@@ -458,6 +475,7 @@ struct WatchRule {
     event_sources: Vec<PathBuf>,
     include: Option<GlobSet>,
     local_excludes: GlobSet,
+    force: bool,
 }
 
 impl WatchRule {
@@ -471,11 +489,12 @@ impl WatchRule {
                 return None;
             }
             let filter_path = if parent_event { event_source } else { path };
-            if is_excluded_event(
+            if backup::is_excluded(
                 filter_path,
                 event_source,
                 default_excludes,
                 &self.local_excludes,
+                self.force,
             ) {
                 return None;
             }
@@ -564,16 +583,6 @@ fn map_event_to_source_scope(path: &Path, event_source: &Path, source: &Path) ->
         .unwrap_or_else(|_| source.to_path_buf())
 }
 
-fn is_excluded_event(path: &Path, source_root: &Path, default: &GlobSet, local: &GlobSet) -> bool {
-    let rel = path.strip_prefix(source_root).unwrap_or(path);
-    default.is_match(rel)
-        || local.is_match(path)
-        || local.is_match(rel)
-        || path
-            .file_name()
-            .is_some_and(|file_name| default.is_match(file_name) || local.is_match(file_name))
-}
-
 fn is_included_event(path: &Path, source_root: &Path, include: Option<&GlobSet>) -> bool {
     let Some(include) = include else {
         return true;
@@ -630,6 +639,7 @@ fn watch_rules_for_sources(source_roots: &[PathBuf]) -> WatchRules {
                 event_sources: vec![source.clone()],
                 include: None,
                 local_excludes: globset_from_patterns(std::iter::empty::<&str>()).unwrap(),
+                force: false,
             })
             .collect(),
         custom_backup_sources: Vec::new(),
@@ -653,6 +663,20 @@ mod tests {
 
     fn env_for(home: &Path) -> Environment {
         Environment::new(home.to_path_buf()).unwrap()
+    }
+
+    #[test]
+    fn ignores_backup_reads_but_keeps_writes() {
+        use AccessKind::{Close, Open, Read};
+        use EventKind::Access;
+
+        assert!(is_read_event(Access(Open(AccessMode::Any))));
+        assert!(is_read_event(Access(Read)));
+        assert!(is_read_event(Access(Close(AccessMode::Read))));
+        assert!(!is_read_event(Access(Close(AccessMode::Write))));
+        assert!(!is_read_event(EventKind::Modify(
+            notify::event::ModifyKind::Any
+        )));
     }
 
     #[test]
@@ -783,6 +807,29 @@ mod tests {
             repo.path(),
             &rules
         ));
+    }
+
+    #[test]
+    fn force_bypasses_only_default_watch_excludes() {
+        let home = tempdir().unwrap();
+        let repo = tempdir().unwrap();
+        let rules = watch_rules_from_toml(
+            r#"
+            [[path]]
+            src = "~/configs"
+            include = ["id_*"]
+            exclude = ["id_skip.bak"]
+            force = true
+            "#,
+            repo.path(),
+            &env_for(home.path()),
+        );
+        let ignored = |name: &str| {
+            should_ignore_event_path(&home.path().join("configs").join(name), repo.path(), &rules)
+        };
+        assert!(!ignored("id_test.bak"));
+        assert!(ignored("id_skip.bak"));
+        assert!(ignored("unrelated.bak"));
     }
 
     #[test]
