@@ -746,7 +746,7 @@ fn remove_empty_orphan_dirs(
     Ok(())
 }
 
-fn is_excluded(
+pub(crate) fn is_excluded(
     path: &Path,
     source_root: &Path,
     default: &GlobSet,
